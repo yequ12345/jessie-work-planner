@@ -23,7 +23,66 @@ function cache(){try{localStorage.setItem(cacheKey(),JSON.stringify({db,rev,dirt
 function cloudStatus(t){$('cloudstatus').textContent=t;$('cloudstatus').className='cloudbar';$('saved').textContent=t}
 function cloudButtons(){ $('cloudlogin').hidden=!!cloudUser;$('cloudlogout').hidden=!cloudUser;$('cloudsync').hidden=!cloudUser; $('cloudlogout').disabled=busy;$('cloudsync').disabled=busy; }
 function queueCloud(){dirty=true;seq++;cache();cloudStatus(conflict?'同步冲突 · 点击立即同步处理':'已修改 · 等待云端同步');clearTimeout(syncTimer);syncTimer=setTimeout(()=>syncCloud(),800)}
-async function getClient(){if(!configured())throw Error('云端尚未配置，请按照部署说明填写 config.js。');if(!initPromise)initPromise=(async()=>{if(!window.supabase){await new Promise((res,rej)=>{let sc=document.createElement('script');sc.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js';sc.onload=res;sc.onerror=()=>rej(Error('无法加载登录组件，请检查网络'));document.head.append(sc)})}cloudClient=window.supabase.createClient(config.url,config.key);return cloudClient})().catch(e=>{initPromise=null;throw e});return initPromise}
+function createPlannerRestClient(config, env) {
+  const base=config.url.replace(/\/+$/,'');
+  const storageKey='jessie-rest-session-v1-'+base.slice(8);
+  let current=null, refreshPromise=null, storageOK=true;
+  function read(){try{return JSON.parse(env.localStorage.getItem(storageKey)||'null')}catch(_){storageOK=false;return current}}
+  function save(s){current=s;try{if(s)env.localStorage.setItem(storageKey,JSON.stringify(s));else env.localStorage.removeItem(storageKey)}catch(_){storageOK=false}return s}
+  function normalize(x){if(!x||typeof x.access_token!=='string'||typeof x.refresh_token!=='string'||!x.user?.id)throw Error('登录服务返回的数据不完整');return {...x,expires_at:Number(x.expires_at)||Math.floor(Date.now()/1000)+Number(x.expires_in||3600)}}
+  async function request(path,{method='GET',body,token,prefer}={}){
+    const headers={apikey:config.key,Accept:'application/json'};
+    if(token)headers.Authorization='Bearer '+token;
+    if(body!==undefined)headers['Content-Type']='application/json';
+    if(prefer)headers.Prefer=prefer;
+    const ctl=env.AbortController?new env.AbortController():null;
+    const timer=ctl?env.setTimeout(()=>ctl.abort(),15000):null;
+    try{
+      let res;
+      try{res=await env.fetch(base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal:ctl?.signal,cache:'no-store',credentials:'omit'})}catch(e){throw Error('无法连接云端服务器，请检查网络或切换手机浏览器')}
+      const raw=await res.text();let data=null;
+      try{data=raw?JSON.parse(raw):null}catch(_){if(res.ok)throw Error('云端返回异常，请稍后重试')}
+      if(!res.ok){const err=Error(data?.msg||data?.message||data?.error_description||'云端请求失败（'+res.status+'）');err.code=data?.code||data?.error_code;err.status=res.status;throw err}
+      return data
+    }finally{if(timer!==null)env.clearTimeout(timer)}
+  }
+  async function session(){
+    if(storageOK)current=read();
+    if(!current)return null;
+    if(current.expires_at>Math.floor(Date.now()/1000)+60)return current;
+    if(!refreshPromise){
+      const refresh=async()=>{
+        if(storageOK)current=read();
+        if(!current)return null;
+        if(current.expires_at>Math.floor(Date.now()/1000)+60)return current;
+        try{return save(normalize(await request('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:{refresh_token:current.refresh_token}})))}
+        catch(e){if(e.status===400||e.status===401||e.status===403)save(null);throw e}
+      };
+      refreshPromise=(env.navigator?.locks?env.navigator.locks.request(storageKey,refresh):refresh()).finally(()=>{refreshPromise=null})
+    }
+    return refreshPromise
+  }
+  async function authResult(fn){try{return {data:await fn(),error:null}}catch(error){return {data:null,error}}}
+  current=read();
+  const auth={
+    signInWithPassword:({email,password})=>authResult(async()=>{const s=save(normalize(await request('/auth/v1/token?grant_type=password',{method:'POST',body:{email,password}})));return {user:s.user,session:s}}),
+    getSession:()=>authResult(async()=>({session:await session()})),
+    signOut:()=>authResult(async()=>{let s=await session().catch(()=>null);if(s){try{await request('/auth/v1/logout?scope=local',{method:'POST',token:s.access_token})}catch(e){if(e.status!==401&&e.status!==403)throw e}}save(null);return {}})
+  };
+  function from(table){
+    if(table!=='planner_state')throw Error('不支持的数据表');
+    let method='GET',body,fields='*';const filters=[];
+    const q={
+      select(f){fields=f;return q},
+      eq(k,v){if(!['user_id','revision'].includes(k))throw Error('不支持的查询字段');filters.push([k,'eq.'+String(v)]);return q},
+      insert(v){method='POST';body=v;return q},
+      update(v){method='PATCH';body=v;return q},
+      maybeSingle:()=>authResult(async()=>{const s=await session();if(!s)throw Error('登录已失效，请退出后重新登录');const params=[['select',fields],...filters].map(([k,v])=>encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&');const result=await request('/rest/v1/planner_state?'+params,{method,body,token:s.access_token,prefer:method==='GET'?undefined:'return=representation'});if(!Array.isArray(result)||result.length>1)throw Error('云端数据返回格式异常');return result[0]||null})
+    };return q
+  }
+  return {auth,from}
+}
+async function getClient(){if(!configured())throw Error('云端尚未配置，请按照部署说明填写 config.js。');if(!initPromise)initPromise=(async()=>{const rest=()=>createPlannerRestClient(config,window);if(window.matchMedia('(max-width:800px)').matches||/MicroMessenger|Android|iPhone|iPad/i.test(navigator.userAgent)){cloudClient=rest();return cloudClient}try{if(!window.supabase){await new Promise((res,rej)=>{let sc=document.createElement('script');let timer=setTimeout(()=>{sc.remove();rej(Error('组件加载超时'))},5000);sc.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js';sc.onload=()=>{clearTimeout(timer);res()};sc.onerror=()=>{clearTimeout(timer);sc.remove();rej(Error('组件加载失败'))};document.head.append(sc)})}cloudClient=window.supabase.createClient(config.url,config.key)}catch(e){cloudClient=rest()}return cloudClient})().catch(e=>{initPromise=null;throw e});return initPromise}
 async function remote(){let {data,error}=await cloudClient.from('planner_state').select('payload,revision').eq('user_id',cloudUser.id).maybeSingle();if(error)throw error;if(data&&(!valid(data.payload)||!Number.isSafeInteger(data.revision)))throw Error('云端数据格式无效，请检查备份。');return data}
 function adopt(r){db=r? r.payload:fresh();rev=r?r.revision:null;dirty=false;conflict=false;seq++;readError=false;cache();render()}
 async function enterCloud(user){if(cloudUser||busy)return;busy=true;let guest=db,guestError=readError;cloudUser=user;rev=null;dirty=false;conflict=false;seq++;db=fresh();readError=false;cloudButtons();document.querySelector('main').inert=true;cloudStatus('正在读取云端数据…');try{let raw=localStorage.getItem(cacheKey());let saved=raw?JSON.parse(raw):null;if(saved&&valid(saved.db)){db=saved.db;rev=saved.rev;dirty=!!saved.dirty}let r=await remote();if(dirty){if((r?.revision??null)!==rev)conflict=true;cache()}else if(r){adopt(r)}else if(saved&&valid(saved.db)&&saved.rev!==null){conflict=true;dirty=true;cache()}else{let hasGuest=guest.tasks.length||Object.keys(guest.notes).length||JSON.stringify(guest.projects)!==JSON.stringify(defaultProjects);if(hasGuest&&confirm('这个云端账号还没有数据。是否将本浏览器的本地工作计划复制到云端？')){db=JSON.parse(JSON.stringify(guest));dirty=true;seq++;cache()}else adopt(null)}render();cloudStatus(conflict?'同步冲突 · 点击立即同步处理':dirty?'本地修改等待同步':'云端已连接 · '+user.email)}catch(e){cloudUser=null;db=guest;readError=guestError;rev=null;dirty=false;conflict=false;render();cloudStatus('读取云端失败 · 本地模式');try{await cloudClient.auth.signOut({scope:'local'})}catch(_){}throw e}finally{busy=false;document.querySelector('main').inert=false;cloudButtons()}if(dirty&&!conflict)syncCloud()}
